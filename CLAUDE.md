@@ -1,0 +1,5 @@
+# MyAnimeList app
+- Official API: `https://api.myanimelist.net/v2`. Public data needs the header `X-MAL-CLIENT-ID`; the user's own list needs `Authorization: Bearer <token>`.
+- Credentials are in `.env`, OAuth tokens in `.tokens.json`. Both are gitignored. Never print or commit their contents.
+- `mal_auth.py` handles OAuth. Use `from mal_auth import get_access_token`, which refreshes the token when needed. Login is interactive, so the user runs `python3 mal_auth.py login` in their own terminal.
+- MAL only supports the `plain` PKCE method.
