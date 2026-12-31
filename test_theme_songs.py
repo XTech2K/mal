@@ -156,6 +156,37 @@ class FindTest(unittest.TestCase):
         self.assertEqual(self.find(FakeYouTube([song("!!!", "Foo")]), ts.parse_theme('"!!!" by Foo'))[1], "ok")
 
 
+class CopyTest(unittest.TestCase):
+    show = {"title": "Show"}
+
+    def row(self, theme, result):
+        return ts.table_row("Opening", self.show, theme, ts.parse_theme(theme), result)
+
+    def test_links_and_table(self):
+        found = (song("Foo", "Bar", video="a"), "ok", None)
+        check = (song("Fooo", "Bar", video="b"), "check", "why")
+        rows = [self.row('"Foo (ふう)" by Bar (ep 1)', found), self.row('"Foo" by Bar (ep 2)', found),
+                self.row('"Foo" by Bar', check), self.row('"Foo" by Bar', (None, "missing", None)),
+                self.row("unreadable", None)]
+        link = "https://www.youtube.com/watch?v="
+        self.assertEqual(ts.clipboard_text(rows, "links"), (f"{link}a\n{link}b", 2))
+        text, count = ts.clipboard_text(rows, "table")
+        lines = [line.split("\t") for line in text.split("\n")]
+        self.assertEqual(count, 5)
+        self.assertEqual({len(line) for line in lines}, {len(ts.COLUMNS)})
+        self.assertEqual(lines[1], ["Show", "Opening", "Foo (ふう)", "Bar", "ep 1", f"{link}a", ""])
+        self.assertIn("check", lines[3][-1])
+        self.assertEqual(lines[4][-2:], ["", "no official audio found"])
+
+    def test_nothing_found(self):
+        self.assertEqual(ts.clipboard_text([self.row('"Foo" by Bar', (None, "missing", None))], "links"), ("", 0))
+
+    def test_cells(self):
+        for text, expected in (("=LOVE", "'=LOVE"), ("1/3", "'1/3"), ("86", "'86"), ("a\tb\nc", "a b c"),
+                               ("7co", "7co"), ("eps 1-2", "eps 1-2"), ("", "")):
+            self.assertEqual(ts.cell(text), expected)
+
+
 class ListTest(unittest.TestCase):
     def test_one_failed_show(self):
         def request(url, token):

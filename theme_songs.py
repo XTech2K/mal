@@ -7,6 +7,8 @@
   .venv/bin/python theme_songs.py --status any --title frieren  shows on your list by title
   .venv/bin/python theme_songs.py --find "cowboy bebop"         look up MAL ids for any show
   .venv/bin/python theme_songs.py --id 52991                    any show by its MAL id (repeatable)
+  .venv/bin/python theme_songs.py --copy                        also copy the links, one per line
+  .venv/bin/python theme_songs.py --copy table                  also copy a table to paste into a spreadsheet
 
 Filters combine, and only cover watching shows unless you give a --status.
 
@@ -18,6 +20,8 @@ covers are skipped. A link marked "check" is a possible match to confirm yoursel
 """
 import argparse
 import re
+import shutil
+import subprocess
 import sys
 import time
 import unicodedata
@@ -32,6 +36,14 @@ FIELDS = "alternative_titles,opening_themes,ending_themes"
 OFFICIAL_AUDIO = "MUSIC_VIDEO_TYPE_ATV"
 MIN_SECONDS = 110  # TV-size cuts run about 90 seconds and aren't always labelled
 WORKERS = 4
+COLUMNS = ["Show", "Type", "Song", "Artist", "Episodes", "Link", "Note"]
+LINK = COLUMNS.index("Link")
+# On Windows (and WSL), clip.exe would garble Japanese or add a hidden character to the first cell
+CLIPBOARDS = (
+    ["powershell.exe", "-NoProfile", "-Command",
+     "[Console]::InputEncoding = New-Object Text.UTF8Encoding $false; "
+     "Set-Clipboard -Value ([Console]::In.ReadToEnd())"],
+    ["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"])
 THEME_PARTS = (r'^(?:#?\w{{1,4}}\s*[:;]\s*|#\w+\s+)?"(?P<title>.+?){quote}(?P<after>\s*\([^()]*\))?'
                r'(?:\s*,?\s*(?:composed |performed |sung )?by\s+(?P<artist>.+?))?'
                r'(?:\s*\((?P<episodes>[^()]*\beps?\b.*)\))?\s*$')
@@ -408,6 +420,23 @@ def show_name(show):
     return (show.get("alternative_titles") or {}).get("en") or show["title"]
 
 
+def explain(result):
+    """Return (link or "", note) for a search result."""
+    song, status, problem = result
+    if song:
+        note = ""
+        if status == "check":
+            names = ", ".join(artist["name"] for artist in song.get("artists") or [])
+            note = (f'check: listed as "{song["title"]}" by {names or "no artist"}, '
+                    f'{song.get("duration") or "unknown length"}; {problem}')
+        return f"https://www.youtube.com/watch?v={song['videoId']}", note
+    if isinstance(status, Exception):
+        return "", f"search failed ({type(status).__name__}: {str(status)[:80]})"
+    if status == "other":
+        return "", "no full official audio found, only a music video, TV-size cut or instrumental"
+    return "", "no official audio found"
+
+
 def describe(show, text, theme, result):
     def escape(value):
         return re.sub(r"([\[\]*_|])", r"\\\1", value)
@@ -416,20 +445,35 @@ def describe(show, text, theme, result):
     label = f'"{theme["title"]}"' + (f' by {theme["artist"]}' if theme["artist"] else "")
     if theme["episodes"]:
         label += f' ({theme["episodes"]})'
-    song, status, problem = result
-    if song:
-        outcome = f"https://www.youtube.com/watch?v={song['videoId']}"
-        if status == "check":
-            names = ", ".join(artist["name"] for artist in song.get("artists") or [])
-            outcome += (f' (check: listed as "{escape(song["title"])}" by {escape(names) or "no artist"}, '
-                        f'{song.get("duration") or "unknown length"}; {problem})')
-    elif isinstance(status, Exception):
-        outcome = f"search failed ({type(status).__name__}: {str(status)[:80]})"
-    elif status == "other":
-        outcome = "no full official audio found, only a music video, TV-size cut or instrumental"
-    else:
-        outcome = "no official audio found"
+    link, note = explain(result)
+    outcome = f"{link} ({escape(note)})" if link and note else link or escape(note)
     return f"- **{escape(show_name(show))}**: {escape(label)}: {outcome}"
+
+
+def table_row(kind, show, text, theme, result):
+    if not theme:
+        return [show_name(show), kind, text, "", "", "", "couldn't read MAL's entry"]
+    return [show_name(show), kind, theme["title"], theme["artist"] or "", theme["episodes"] or "",
+            *explain(result)]
+
+
+def cell(value):
+    """Make text safe to paste: one cell each, and not read as a formula, number or date."""
+    value = " ".join(value.split())
+    return f"'{value}" if re.match(r"[=+\-@']|[\d\s/.:-]+$", value) else value
+
+
+def clipboard_text(rows, mode):
+    """Return the text to paste and how many rows it has, without the header."""
+    if mode == "links":
+        lines = list(dict.fromkeys(row[LINK] for row in rows if row[LINK]))
+        return "\n".join(lines), len(lines)
+    return "\n".join("\t".join(map(cell, row)) for row in [COLUMNS, *rows]), len(rows)
+
+
+def find_clipboard():
+    """Return the command that copies text on this computer, or None."""
+    return next((command for command in CLIPBOARDS if shutil.which(command[0])), None)
 
 
 def main():
@@ -442,6 +486,8 @@ def main():
     parser.add_argument("--title", help="part of the title, in any language MAL lists")
     parser.add_argument("--id", type=int, action="append", help="a MAL anime id, instead of your list")
     parser.add_argument("--find", metavar="NAME", help="only search MAL and print matching ids")
+    parser.add_argument("--copy", nargs="?", const="links", choices=("links", "table"),
+                        help="also copy the links (default) or a full table to the clipboard")
     args = parser.parse_args()
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be at least 1")
@@ -452,6 +498,9 @@ def main():
             return print_search(args.find, get_access_token())
         except (AuthError, OSError) as error:
             sys.exit(f"Error: {error}")
+    clipboard = find_clipboard() if args.copy else None
+    if args.copy and not clipboard:
+        sys.exit("--copy needs a clipboard command: powershell.exe, pbcopy, wl-copy or xclip.")
     try:
         from ytmusicapi import YTMusic
     except ImportError:
@@ -475,6 +524,7 @@ def main():
             return None, error, None
 
     failed = False
+    rows = []
     with ThreadPoolExecutor(WORKERS) as pool:
         for heading, field in (("Openings", "opening_themes"), ("Endings", "ending_themes")):
             entries = [(show, item["text"], parse_theme(item["text"]))
@@ -483,6 +533,7 @@ def main():
             for entry, result in zip(entries, pool.map(search, entries)):
                 failed |= bool(result) and isinstance(result[1], Exception)
                 print(describe(*entry, result), flush=True)
+                rows.append(table_row(heading[:-1], *entry, result))
             for show in shows:
                 if not show.get(field):
                     print(f"- **{show_name(show)}**: none listed on MAL")
@@ -490,6 +541,17 @@ def main():
     if errors:
         print("## Shows that couldn't be loaded from MAL\n")
         print("\n".join(f"- {error}" for error in errors), flush=True)
+    if args.copy:
+        text, count = clipboard_text(rows, args.copy)
+        what = "links" if args.copy == "links" else "table rows"
+        if not count:
+            print(f"No {what} to copy, so the clipboard is unchanged.", file=sys.stderr)
+        else:
+            try:
+                subprocess.run(clipboard, input=text.encode(), check=True, timeout=30)
+            except (OSError, subprocess.SubprocessError) as error:
+                sys.exit(f"Couldn't copy to the clipboard: {error}")
+            print(f"Copied {count} {what} to the clipboard.", file=sys.stderr)
     if failed or errors:
         sys.exit("Some searches failed. Run it again to retry them.")
 

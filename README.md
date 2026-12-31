@@ -116,7 +116,11 @@ Then:
 .venv/bin/python theme_songs.py --status any --title frieren  # shows on your list by title
 .venv/bin/python theme_songs.py --find "cowboy bebop"         # look up MAL ids for any show
 .venv/bin/python theme_songs.py --id 52991                    # any show by its MAL id
+.venv/bin/python theme_songs.py --copy                        # also copy the links
+.venv/bin/python theme_songs.py --copy table                  # also copy a full table
 ```
+
+To get the results into Google Sheets, use `--copy`, click a cell and paste. `--copy` puts the links in one column, without repeats. `--copy table` adds a header row and columns for the show, type, song, artist, episodes, link and note, and includes songs that weren't found. Both work with the filters.
 
 Filters combine, and only cover watching shows unless you give a `--status`. With Claude, type `/theme-songs`, plus any criteria in plain words: `/theme-songs completed shows from fall 2026 I scored 8 or higher`.
 
