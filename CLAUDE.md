@@ -3,3 +3,4 @@
 - Credentials are in `.env`, OAuth tokens in `.tokens.json`. Both are gitignored. Never print or commit their contents.
 - `mal_auth.py` handles OAuth. Use `from mal_auth import get_access_token`, which refreshes the token when needed. Login is interactive, so the user runs `python3 mal_auth.py login` in their own terminal.
 - MAL only supports the `plain` PKCE method.
+- `season_lineup.py` matches and dates the user's seasonal lineups. When they paste one, follow the `season-lineup` skill (`.claude/skills/season-lineup/SKILL.md`).

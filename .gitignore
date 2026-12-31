@@ -3,3 +3,4 @@
 !.env.example
 .tokens.json*
 __pycache__/
+.cache/
