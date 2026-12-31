@@ -16,7 +16,7 @@ You need Python 3.9 or later. There are no packages to install.
 1. Copy `.env.example` to `.env` and fill in your MAL API client details.
 2. Log in: `python3 mal_auth.py login`
 
-Logins last about a month, so expect to log in again each season. Only adding shows to your list needs a login. To check it, run `python3 mal_auth.py status`.
+Logins last about a month, so expect to log in again each season. Only adding shows to your list and the score table need a login. To check it, run `python3 mal_auth.py status`.
 
 ## Lineup format
 
@@ -94,9 +94,14 @@ Once everything is saved, `add` deletes the lineup file. If something goes wrong
 - `match` won't replace an existing lineup file unless you add `--force`, which discards any edits you made to it.
 - A MAL start date is sometimes an early streaming debut in Japan, not the regular TV premiere.
 
+## Score table
+
+`python3 score_table.py` counts the shows on your list by score and status, and prints a Markdown table. It needs a login, and only reads your list. With Claude, type `/score-table`.
+
 ## Files
 
 - `season_lineup.py`: the lineup script
+- `score_table.py`: the score table script
 - `mal_auth.py`: MAL login
-- `.claude/skills/season-lineup/SKILL.md`: the steps Claude follows
+- `.claude/skills/`: the steps Claude follows for each script
 - `.env`, `.tokens.json`, `.cache/`, `lineups/`: your API details, login, saved season data and temporary lineup files (not committed to git)
