@@ -53,7 +53,7 @@ Save your lineup as a text file, such as `lineup.txt`, then:
 python3 season_lineup.py match lineup.txt
 ```
 
-This downloads the season if needed and saves the matches to `lineups/<year>-<season>.json`. If a match is unclear, pick a suggestion, type a MAL ID, or press Enter to skip. Read through the `matched:` lines, since a confident match can still be wrong. To fix one, change its `id` in the file.
+This downloads the season if needed and saves the matches to a temporary file, `lineups/<year>-<season>.json`. If a match is unclear, pick a suggestion, type a MAL ID, or press Enter to skip. Read through the `matched:` lines, since a confident match can still be wrong. To fix one, change its `id` in the file.
 
 **2. Fill in missing dates**
 
@@ -71,6 +71,8 @@ Japanese schedules often use times past 24:00. For example, Jan 3 at 25:05 is `2
 python3 season_lineup.py format lineups/2027-winter.json
 ```
 
+If you only want the dates, add `--delete` to remove the lineup file afterward.
+
 Shows without a match or a date go at the end of their section, with a warning.
 
 **4. Add the shows to your list**
@@ -83,6 +85,8 @@ python3 season_lineup.py add lineups/2027-winter.json
 
 `--dry-run` shows what would be added without changing anything. Shows already in Plan to Watch get the season tag and keep their other tags. Shows with any other status are left alone.
 
+Once everything is saved, `add` deletes the lineup file. If something goes wrong, it keeps the file so you can try again.
+
 ### Good to know
 
 - To see every show in a season with its MAL ID, or to update saved air dates, run `python3 season_lineup.py fetch 2027 winter`.
@@ -94,6 +98,5 @@ python3 season_lineup.py add lineups/2027-winter.json
 
 - `season_lineup.py`: the lineup script
 - `mal_auth.py`: MAL login
-- `lineups/`: saved matches for each season
 - `.claude/skills/season-lineup/SKILL.md`: the steps Claude follows
-- `.env`, `.tokens.json`, `.cache/`: your API details, login and saved season data (not committed to git)
+- `.env`, `.tokens.json`, `.cache/`, `lineups/`: your API details, login, saved season data and temporary lineup files (not committed to git)

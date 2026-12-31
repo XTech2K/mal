@@ -8,6 +8,8 @@
   python3 season_lineup.py add X.json --dry-run    show what would be added
 
 `match` is optional: it suggests shows by comparing titles and asks about unclear ones.
+Lineup files are temporary: `add` deletes the file once everything is saved, and
+`format --delete` deletes it after printing. `add --dry-run` keeps it.
 `match` and `format` use the season saved by `fetch`; `match` fetches it if needed.
 The full workflow and lineup file format are in .claude/skills/season-lineup/SKILL.md.
 """
@@ -277,7 +279,12 @@ def eastern_date(show, node):
     return moment.replace(tzinfo=JAPAN).astimezone(EASTERN).date(), None
 
 
-def format_lineup(path):
+def delete_lineup(path):
+    Path(path).unlink()
+    print(f"Deleted {path}", file=sys.stderr)
+
+
+def format_lineup(path, delete):
     lineup, nodes = load_lineup(path)
     warnings, blocks = [], []
     for section in lineup["sections"]:
@@ -298,6 +305,8 @@ def format_lineup(path):
     print(lineup["title"] + "\n" + "\n\n".join(blocks))
     for warning in warnings:
         print(f"WARNING: {warning}", file=sys.stderr)
+    if delete:
+        delete_lineup(path)
 
 
 def my_list(headers):
@@ -351,6 +360,8 @@ def add(path, dry_run):
         if wrong:
             raise AuthError("Not saved as expected: " + ", ".join(wrong))
         print(f"Verified {len(expected)} updated. List size {len(current)} -> {len(final)}.")
+    if not dry_run:
+        delete_lineup(path)
 
 
 def main():
@@ -364,7 +375,9 @@ def main():
     p.add_argument("lineup", help="text file with the lineup")
     p.add_argument("--force", action="store_true", help="replace an existing lineup file")
     p.add_argument("--no-prompt", action="store_true", help="list unclear shows without asking")
-    commands.add_parser("format").add_argument("lineup")
+    p = commands.add_parser("format")
+    p.add_argument("lineup")
+    p.add_argument("--delete", action="store_true", help="delete the lineup file after printing")
     p = commands.add_parser("add")
     p.add_argument("lineup")
     p.add_argument("--dry-run", action="store_true")
@@ -375,7 +388,7 @@ def main():
         elif args.command == "match":
             match(args.lineup, args.force, sys.stdin.isatty() and not args.no_prompt)
         elif args.command == "format":
-            format_lineup(args.lineup)
+            format_lineup(args.lineup, args.delete)
         else:
             add(args.lineup, args.dry_run)
     except AuthError as error:
