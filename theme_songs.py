@@ -14,12 +14,12 @@ Needs a login (python3 mal_auth.py login) and ytmusicapi (see README.md). It onl
 
 Theme names come from MAL. Songs are searched on YouTube Music, keeping only official audio
 ("Art Tracks", the uploads on "Artist - Topic" channels). TV-size cuts, instrumentals and
-covers are skipped. A link marked "check" is a likely match to confirm yourself: its artist
-couldn't be compared, or it's labelled as another version.
+covers are skipped. A link marked "check" is a possible match to confirm yourself, with the reason.
 """
 import argparse
 import re
 import sys
+import time
 import unicodedata
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -32,16 +32,24 @@ FIELDS = "alternative_titles,opening_themes,ending_themes"
 OFFICIAL_AUDIO = "MUSIC_VIDEO_TYPE_ATV"
 MIN_SECONDS = 110  # TV-size cuts run about 90 seconds and aren't always labelled
 WORKERS = 4
-THEME = re.compile(r'^(?:#\w+:?\s*)?"(?P<title>.+)"(?:\s+by\s+(?P<artist>.+?))?'
-                   r'(?:\s*\((?P<episodes>eps?\b[^()]*)\))?\s*$')
+THEME_PARTS = (r'^(?:#?\w{{1,4}}\s*[:;]\s*|#\w+\s+)?"(?P<title>.+?){quote}(?P<after>\s*\([^()]*\))?'
+               r'(?:\s*,?\s*(?:composed |performed |sung )?by\s+(?P<artist>.+?))?'
+               r'(?:\s*\((?P<episodes>[^()]*\beps?\b.*)\))?\s*$')
+THEME = re.compile(THEME_PARTS.format(quote='"'), re.I)
+UNCLOSED_THEME = re.compile(THEME_PARTS.format(quote='"?'), re.I)  # some entries lack the end quote
 PARENS = re.compile(r"\(([^()]*)\)|\[([^\[\]]*)\]")
 FEATURED = re.compile(r"[(\[]?\s*\b(?:feat|ft)\b\.?\s*(.+)", re.I)
-ALTERNATE = re.compile(r"\bver\b|version|バージョン", re.I)  # may still be the full song
-OTHER_VERSION = re.compile(
-    r"tv\s*-?\s*(?:size|edit|ver|サイズ)|short\s*(?:ver|size|edit)|\binst(?:rumental)?\b|off\s*vocal"
-    r"|karaoke|カラオケ|\bcover(?:s|ed)?\b|カバー|\blive\b|remix|acoustic|\bpiano\b|\bguitar\b|orchestra"
-    r"|原曲歌手|original by|music box|オルゴール|nightcore|sped up|slowed|lo-?fi|\b8.?bit\b"
-    r"|(?:english|chinese|korean|movie|anime)\s*(?:ver|edit)", re.I)
+SEPARATORS = re.compile(r"\s*(?:\b(?:feat|ft)\b\.?|\b(?:with|to|and)\b|[&,、×/;]|\sx\s)\s*", re.I)
+ROMAJI = re.compile(r"(?:(?:[kgsztdnhbpmrjfwyv]|[kgnhbpmr]y|sh|ch|ts|kk|ss|tt|pp|ssh|tch)?[aiueo]|n)+")
+SEASON_NUMBER = re.compile(r"第\s*[\d一二三四五六七八九十]+\s*(?:期|シーズン|クール|部)|\d+(?:st|nd|rd|th) season"
+                           r"|season\s*\d+|\s\d+$", re.I)
+TV_SIZE = re.compile(r"\btv\s*-?\s*(?:size|edit|ver)|tv\s*サイズ|short\s*(?:ver|size|edit)", re.I)
+OTHER_VERSIONS = [re.compile(pattern, re.I) for pattern in (
+    r"\binst(?:rumental)?\b|off\s*vocal", r"karaoke|カラオケ|原曲歌手|original by",
+    r"\bcover(?:s|ed)?\b|カバー", r"(?<!love )\blive\b", r"remix", r"acoustic", r"\bpiano\b",
+    r"\bguitar\b", r"orchestra", r"music box|オルゴール", r"nightcore|sped up|slowed", r"lo-?fi",
+    r"\b8.?bit\b", r"(?:english|chinese|korean)\s*(?:ver|edit)")]
+ALTERNATE = re.compile(r"\bver\b|version|バージョン|(?:movie|anime)\s*edit", re.I)  # may be the full song
 
 
 def clean(text):
@@ -49,12 +57,22 @@ def clean(text):
     return text.translate(str.maketrans("‘’“”", "''\"\"")).strip()
 
 
+def plain_letter(char):
+    """Drop accents from Latin letters. Japanese voicing marks change the letter, so they stay."""
+    base = unicodedata.normalize("NFD", char)[0]
+    return base if base.isascii() else char
+
+
 def key(text):
     """Reduce text to comparable letters, evening out common romanization differences."""
-    text = "".join(char for char in clean(text).casefold() if char.isalnum())
+    text = "".join(plain_letter(char) for char in clean(text).casefold() if char.isalnum())
     for old, new in (("wo", "o"), ("ou", "o"), ("oo", "o"), ("uu", "u")):
         text = text.replace(old, new)
     return text
+
+
+def title_key(title):
+    return key(title) or "".join(clean(title).split())  # some titles are only symbols
 
 
 def similar(first, second):
@@ -65,71 +83,136 @@ def with_parens(text):
     """The text without its parentheses, then what was inside each pair."""
     text = clean(text)
     inside = [first or second for first, second in PARENS.findall(text)]
-    return [part for part in (PARENS.sub(" ", text).strip(), *inside) if key(part)]
+    return [part for part in (PARENS.sub(" ", text).strip(), *inside) if key(part)] or [text]
 
 
 def is_latin(text):
-    return all(ord(char) < 0x250 for char in key(text))
+    return key(text).isascii()
 
 
 def parse_theme(text):
-    match = THEME.match(clean(text))
-    return match.groupdict() if match else None
+    match = THEME.match(clean(text)) or UNCLOSED_THEME.match(clean(text))
+    if not match:
+        return None
+    return {"title": match["title"] + (match["after"] or ""), "artist": match["artist"],
+            "episodes": match["episodes"]}
 
 
 def title_score(theme_title, found_title):
+    """1 for the same title, 0.85 to 1 for a similar one, otherwise 0."""
     found_title = FEATURED.sub("", clean(found_title))
-    wanted = {key(theme_title), *map(key, with_parens(theme_title))}
-    found = set()
-    for part in (found_title, *found_title.split(" - ")):
-        found.update((key(part), key(PARENS.sub(" ", part))))
-    # Parentheses can hold a translation, but "(TV size)" and the like never match a title
-    score = max((similar(a, b) for a in wanted for b in found if a and b), default=0)
+    wanted = {title_key(title) for title in (theme_title, *with_parens(theme_title))} - {""}
+    found = {title_key(form) for part in (found_title, *found_title.split(" - "))
+             for form in (part, PARENS.sub(" ", part))} - {""}
+    if wanted & found:
+        return 1
+    # Short titles and ones that differ by a number are too easily a different song
+    scores = [similar(a, b) for a in wanted for b in found
+              if min(len(a), len(b)) >= 6 and re.findall(r"\d+", a) == re.findall(r"\d+", b)]
+    score = max(scores, default=0)
     return score if score >= 0.85 else 0
 
 
-def artist_names(artist):
-    names = []
-    for part in with_parens(artist):
-        for name in re.split(r"\s*(?:\bfeat\.?|\bft\.?|\bCV[:.]?\s|\bCV:|&|,|、|×|/|\bto\b)\s*", part):
-            if key(name) and key(name) != "cv":
-                names.append(re.sub(r"^the\s+", "", name.strip(), flags=re.I))
-    return names
+def is_romaji(text):
+    plain = "".join(map(plain_letter, clean(text).casefold()))
+    words = re.findall(r"[a-z]+", plain)
+    return is_latin(text) and bool(words) and all(map(ROMAJI.fullmatch, words))
 
 
-def same_artist(wanted, found):
+def uncomparable_title(theme_title, song, show):
+    """Say why a different title could still be the same song, or return None."""
+    found = clean(song["title"]).split(" - ")[0]
+    if is_romaji(theme_title) and not is_latin(found):
+        return "the title can't be compared"
+    if (is_romaji(with_parens(theme_title)[0]) and is_latin(found) and not is_romaji(found)
+            and names_show(song, show, "en")):
+        return "the title may be a translation"
+    return None
+
+
+def artist_credits(text):
+    """Split a credit into one set of names per artist, such as {"Emilia", "Rie Takahashi"}."""
+    inside = []
+
+    def hide(match):
+        inside.append(match[1] or match[2] or "")
+        return f" \0{len(inside) - 1}\0 "
+
+    credits = []
+    for part in SEPARATORS.split(PARENS.sub(hide, clean(text))):
+        names = [re.sub("\0\\d+\0", " ", part)]
+        for index in re.findall("\0(\\d+)\0", part):
+            names += [inside[int(index)], *SEPARATORS.split(inside[int(index)])]
+        names = {re.sub(r"^(?:the\s+|cv\b[:.]?\s*)", "", name.strip(), flags=re.I) for name in names}
+        names = {name for name in names if key(name)}
+        if names:
+            credits.append(names)
+    return credits
+
+
+def compare_artist(wanted, found):
+    """Return 2 for the same name, 1 for a similar one, otherwise 0."""
     a, b = key(wanted), key(found)
-    if a == b:
-        return True
-    if min(len(a), len(b)) >= 4 and (a in b or b in a):
-        return True
     flipped = key("".join(reversed(wanted.split())))  # given name first or family name first
-    return len(a) >= 4 and max(similar(a, b), similar(flipped, b)) >= 0.8
+    if b in (a, flipped):
+        return 2
+    if any(len(short) >= 4 and short in map(key, clean(long).split())
+           for short, long in ((a, found), (b, wanted))):
+        return 1
+    if min(len(a), len(b)) < 6:
+        return 0
+    return int(a in b or b in a or max(similar(a, b), similar(flipped, b)) >= 0.8)
 
 
-def artist_score(theme_artist, song):
-    """Share of MAL's artist names found on the song, or None if the scripts can't be compared."""
-    wanted = artist_names(theme_artist)
-    found = [name for artist in song.get("artists") or [] for name in artist_names(artist["name"])]
+def artist_match(theme_artist, song):
+    """Return (rank, problem). The rank is 0 for a different artist, and the problem is None for
+    a full match."""
+    unknown = 0.1, "the artist can't be compared"
+    wanted = artist_credits(theme_artist or "")
+    credited = [artist["name"] for artist in song.get("artists") or [] if artist.get("name")]
     featured = FEATURED.search(clean(song["title"]))
     if featured:
-        found += artist_names(featured[1])
+        credited.append(featured[1])
+    found = {name for text in credited for names in artist_credits(text) for name in names}
+    found.update(PARENS.sub(" ", clean(text)) for text in credited)  # names such as "A & B"
+    found = {name for name in found if key(name)}
     if not wanted or not found:
-        return None
-    matched = sum(any(same_artist(name, other) for other in found) for name in wanted)
-    if matched:
-        return matched / len(wanted)
-    if {is_latin(name) for name in wanted}.isdisjoint({is_latin(name) for name in found}):
-        return None
-    return 0
+        return unknown
+    if any(compare_artist(PARENS.sub(" ", clean(theme_artist)), name) == 2 for name in found):
+        return 1, None
+    scores = [max(compare_artist(name, other) for name in names for other in found)
+              for names in wanted]
+    rank = sum(scores) / (2 * len(scores))
+    if rank == 1:
+        return 1, None
+    if 0 in scores and rank:
+        return rank, "only some of the artists match"
+    if rank:
+        return rank, "the artist's name is only similar"
+    # A name in one script says nothing about a name in the other
+    for names in wanted:
+        scripts = {is_latin(name) for name in names}
+        if len(scripts) == 1 and {is_latin(name) for name in found} - scripts:
+            return unknown
+    return 0, None
 
 
-def names_show(song, show):
+def album_name(song):
+    album = song.get("album") or ""
+    return clean(album if isinstance(album, str) else album.get("name"))
+
+
+def names_show(song, show, language="ja"):
     """Whether the album credits the show, such as "TV Anime ... Ending Theme"."""
-    album = clean((song.get("album") or {}).get("name"))
-    japanese = key((show.get("alternative_titles") or {}).get("ja"))
-    match = SequenceMatcher(None, japanese, key(album), autojunk=False).find_longest_match()
-    return match.size >= 6 and not OTHER_VERSION.search(album)
+    title = clean((show.get("alternative_titles") or {}).get(language))
+    title = key(SEASON_NUMBER.sub("", title))
+    return len(title) >= 3 and title in key(album_name(song))
+
+
+def version_labels(text):
+    """How often each version label appears in one language's part of a title."""
+    parts = clean(text).split(" - ")
+    return [max(len(label.findall(part)) for part in parts) for label in OTHER_VERSIONS]
 
 
 def seconds(song):
@@ -141,71 +224,103 @@ def seconds(song):
     return total
 
 
-def judge(song, theme, show):
-    """Return (rank, status) for a search result or album track:
+def judge(song, theme, show, top_result=False):
+    """Return (rank, status, problem) for a search result or album track:
 
     "ok"      the full official audio
-    "check"   probably that, but the artist or version is uncertain
+    "check"   possibly that, with the problem to look into
     "other"   the right song, but a TV-size cut, instrumental or music video
     None      a different song or artist
     """
+    if not song.get("videoId"):
+        return 0, None, None
+    problems = []
     title = title_score(theme["title"], song["title"])
-    artist = artist_score(theme["artist"] or "", song)
-    if not song.get("videoId") or not title or artist == 0:
-        return 0, None
-    rank = title + (artist or 0)
-    unlike_theme = [pattern for pattern in (OTHER_VERSION, ALTERNATE)
-                    if pattern.search(clean(song["title"])) and not pattern.search(theme["title"])]
-    if (song.get("videoType") != OFFICIAL_AUDIO or OTHER_VERSION in unlike_theme
-            or 0 < seconds(song) < MIN_SECONDS):
-        return rank, "other" if artist else None
-    if unlike_theme or (artist is None and not names_show(song, show)):
-        return rank, "check"
-    return rank, "ok"
+    artist, artist_problem = artist_match(theme["artist"], song)
+    if not title and top_result and artist == 1:
+        reason = uncomparable_title(theme["title"], song, show)
+        if reason:
+            title = 0.5
+            problems.append(reason)
+    if not title or not artist:
+        return 0, None, None
+    rank = title + artist
+    extra_label = any(found > wanted for found, wanted in
+                      zip(version_labels(song["title"]), version_labels(theme["title"])))
+    if song.get("videoType") != OFFICIAL_AUDIO or extra_label or TV_SIZE.search(clean(song["title"])):
+        return rank, "other" if title == 1 and artist >= 0.5 else None, None
+    if 0.5 < title < 1:
+        problems.append("the title is only similar")
+    if artist_problem and not (artist == 0.1 and title == 1 and names_show(song, show)):
+        problems.append(artist_problem)
+    if ALTERNATE.search(clean(song["title"])) and not ALTERNATE.search(theme["title"]):
+        problems.append("it's labelled as another version")
+    if any(version_labels(album_name(song))) and not any(version_labels(theme["title"])):
+        problems.append("the album may be another version")
+    if 0 < seconds(song) < MIN_SECONDS:
+        problems.append("it's short, so it may be a TV-size cut")
+    if problems:
+        return rank - len(problems), "check", "; ".join(problems)
+    return rank, "ok", None
 
 
 def queries(theme):
-    title, artist = with_parens(theme["title"]), with_parens(theme["artist"] or "")
-    native = f"{title[-1]} {artist[-1] if artist else ''}"
-    romanized = f"{title[0]} {artist[0] if artist else ''}"
+    title, artist = with_parens(theme["title"]), with_parens(theme["artist"])
+    native = f"{title[-1]} {artist[-1]}"
+    romanized = f"{title[0]} {artist[0]}"
     return list(dict.fromkeys(query.strip() for query in (native, romanized)))
 
 
 def find_song(youtube, theme, show):
-    """Return (song or None, status), with the statuses from judge()."""
+    """Return (song or None, status, problem), with the statuses from judge()."""
     found = {"ok": [], "check": [], "other": []}
+    errors = []
 
-    def consider(songs):
-        for song in songs:
-            rank, status = judge(song, theme, show)
+    def attempt(request, *args, **kwargs):
+        try:
+            return request(*args, **kwargs)
+        except Exception as error:  # ytmusicapi raises many types; keep what other requests find
+            errors.append(error)
+            return []
+
+    def consider(songs, search=False):
+        for position, song in enumerate(songs):
+            rank, status, problem = judge(song, theme, show, search and position == 0)
             if status:
-                found[status].append((rank, song))
+                found[status].append((rank, song, problem))
 
     def best(status):
-        return max(found[status], key=lambda item: item[0])[1], status
+        _, song, problem = max(found[status], key=lambda item: item[0])
+        return song, status, problem
 
     for query in queries(theme):
-        consider(youtube.search(query, filter="songs", limit=20))
+        consider(attempt(youtube.search, query, filter="songs", limit=20), search=True)
         if found["ok"]:
             return best("ok")
     # Search can show a song's music video or TV-size cut in place of its official audio,
     # but the release's own playlist still has it
-    albums = [(song.get("album") or {}).get("id") for _, song in found["check"] + found["other"]]
+    albums = [song["album"].get("id") for _, song, _ in found["other"] + found["check"]
+              if isinstance(song.get("album"), dict)]
     for query in queries(theme):
-        albums += [album["browseId"] for album in youtube.search(query, filter="albums", limit=20)
+        albums += [album["browseId"] for album in attempt(youtube.search, query, filter="albums", limit=20)
                    if title_score(theme["title"], album["title"])
-                   and artist_score(theme["artist"] or "", album)]
+                   and artist_match(theme["artist"], album)[0]]
     for album in list(dict.fromkeys(filter(None, albums)))[:4]:
-        release = youtube.get_album(album)
+        release = attempt(youtube.get_album, album)
+        if not release:
+            continue
         try:
-            consider(youtube.get_playlist(release["audioPlaylistId"], limit=None)["tracks"])
-        except (AttributeError, KeyError, TypeError):  # no playlist, or it does not open
-            consider(release["tracks"])
+            tracks = youtube.get_playlist(release["audioPlaylistId"], limit=None)["tracks"]
+        except Exception:  # some releases have no playlist, or one that doesn't open
+            tracks = release["tracks"]
+        consider({**song, "album": {"name": release["title"], "id": album}} for song in tracks)
         if found["ok"]:
             return best("ok")
     if found["check"]:
         return best("check")
-    return None, "other" if found["other"] else "missing"
+    if errors:
+        raise errors[0]
+    return None, "other" if found["other"] else "missing", None
 
 
 def season_filter(text):
@@ -237,6 +352,8 @@ def matches(item, args):
     if args.title:
         names = show.get("alternative_titles") or {}
         titles = [show["title"], names.get("en"), names.get("ja"), *(names.get("synonyms") or [])]
+        if len(key(args.title)) < 3:  # too short to look for inside other words
+            return any(key(args.title) in map(key, re.split(r"[\W_]+", title or "")) for title in titles)
         return any(key(args.title) in key(title) for title in titles)
     return True
 
@@ -257,13 +374,27 @@ def list_ids(args, token):
 
 
 def get_shows(ids, token):
+    """Return the shows, and an error message for each one that couldn't be fetched."""
+    def fetch(show):
+        for last_try in (False, True):
+            try:
+                return request_json(f"{API_URL}/anime/{show}?fields={FIELDS}", token=token)
+            except (AuthError, OSError) as error:
+                if last_try:
+                    return f"MAL id {show}: {error}"
+                time.sleep(1)
+
     # MAL leaves themes out of list results, so each show needs its own request
     with ThreadPoolExecutor(WORKERS) as pool:
-        return list(pool.map(
-            lambda show: request_json(f"{API_URL}/anime/{show}?fields={FIELDS}", token=token), ids))
+        results = list(pool.map(fetch, ids))
+    return ([show for show in results if isinstance(show, dict)],
+            [error for error in results if isinstance(error, str)])
 
 
 def print_search(name, token):
+    if len(name.strip()) < 3:
+        sys.exit("MAL can't search for names under 3 characters. Use a longer form of the title, "
+                 'such as "86 Eighty-Six" for "86".')
     query = urllib.parse.urlencode({"q": name, "limit": 10, "nsfw": "true",
                                     "fields": "alternative_titles,start_season,media_type"})
     for item in request_json(f"{API_URL}/anime?{query}", token=token)["data"]:
@@ -285,12 +416,13 @@ def describe(show, text, theme, result):
     label = f'"{theme["title"]}"' + (f' by {theme["artist"]}' if theme["artist"] else "")
     if theme["episodes"]:
         label += f' ({theme["episodes"]})'
-    song, status = result
+    song, status, problem = result
     if song:
         outcome = f"https://www.youtube.com/watch?v={song['videoId']}"
         if status == "check":
             names = ", ".join(artist["name"] for artist in song.get("artists") or [])
-            outcome += f' (check: listed as "{escape(song["title"])}" by {escape(names) or "no artist"})'
+            outcome += (f' (check: listed as "{escape(song["title"])}" by {escape(names) or "no artist"}, '
+                        f'{song.get("duration") or "unknown length"}; {problem})')
     elif isinstance(status, Exception):
         outcome = f"search failed ({type(status).__name__}: {str(status)[:80]})"
     elif status == "other":
@@ -330,7 +462,7 @@ def main():
         ids = args.id or list_ids(args, token)
         if not ids:
             sys.exit("No shows on your list match.")
-        shows = get_shows(ids, token)
+        shows, errors = get_shows(ids, token)
         youtube = YTMusic()
     except (AuthError, OSError) as error:
         sys.exit(f"Error: {error}")
@@ -340,22 +472,25 @@ def main():
         try:
             return find_song(youtube, theme, show) if theme else None
         except Exception as error:  # one failed search shouldn't lose the rest
-            return None, error
+            return None, error, None
 
     failed = False
     with ThreadPoolExecutor(WORKERS) as pool:
         for heading, field in (("Openings", "opening_themes"), ("Endings", "ending_themes")):
             entries = [(show, item["text"], parse_theme(item["text"]))
                        for show in shows for item in show.get(field) or []]
-            print(f"## {heading}\n")
+            print(f"## {heading}\n", flush=True)
             for entry, result in zip(entries, pool.map(search, entries)):
                 failed |= bool(result) and isinstance(result[1], Exception)
-                print(describe(*entry, result))
+                print(describe(*entry, result), flush=True)
             for show in shows:
                 if not show.get(field):
                     print(f"- **{show_name(show)}**: none listed on MAL")
             print()
-    if failed:
+    if errors:
+        print("## Shows that couldn't be loaded from MAL\n")
+        print("\n".join(f"- {error}" for error in errors), flush=True)
+    if failed or errors:
         sys.exit("Some searches failed. Run it again to retry them.")
 
 

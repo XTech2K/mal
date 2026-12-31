@@ -22,6 +22,7 @@ argument-hint: "[criteria, such as: completed shows from fall 2026 scored 8+]"
 3. Post the results in your reply, since the user may not see the command output. Keep the Openings and Endings groups, with the show title, song and plain youtube.com link on each line. Include the ones with no link and the reason, and keep any "check" notes. Don't fill gaps with links from elsewhere unless they ask.
 4. If something goes wrong:
    - "ytmusicapi is missing": run the setup command it prints, then try again.
-   - "Not logged in", or HTTP 400 or 401 from MAL: ask the user to run `python3 mal_auth.py login` in their own terminal.
-   - "search failed" on some lines: run it once more. If most still fail, YouTube Music may have changed: update with `.venv/bin/pip install -U -r requirements.txt`.
+   - "Not logged in", HTTP 401, or an HTTP 400 that mentions the token: ask the user to run `python3 mal_auth.py login` in their own terminal.
+   - `--find` says the name is too short: use the show's longer or Japanese title.
+   - "search failed" on some lines, or shows that couldn't be loaded: run it once more. If most still fail, YouTube Music may have changed: update with `.venv/bin/pip install -U -r requirements.txt`.
    - "No shows on your list match": say so, with the criteria you used.

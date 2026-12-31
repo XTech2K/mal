@@ -120,13 +120,16 @@ Then:
 
 Filters combine, and only cover watching shows unless you give a `--status`. With Claude, type `/theme-songs`, plus any criteria in plain words: `/theme-songs completed shows from fall 2026 I scored 8 or higher`.
 
-It skips music videos, TV-size cuts, instrumentals and covers. Links marked "check" are likely matches to confirm yourself. `ytmusicapi` is unofficial, so a YouTube Music change can break it; updating the package usually fixes that.
+It skips music videos, TV-size cuts, instrumentals and covers. Links marked "check" are possible matches to confirm yourself, with the reason. `ytmusicapi` is unofficial, so a YouTube Music change can break it; updating the package usually fixes that.
+
+Run the tests with `python3 -m unittest`. They don't need a login or a connection.
 
 ## Files
 
 - `season_lineup.py`: the lineup script
 - `score_table.py`: the score table script
 - `theme_songs.py`, `requirements.txt`: the theme song script and the package it needs
+- `test_theme_songs.py`: tests for the theme song script
 - `mal_auth.py`: MAL login
 - `.claude/skills/`: the steps Claude follows for each script
 - `.env`, `.tokens.json`, `.cache/`, `lineups/`: your API details, login, saved season data and temporary lineup files (not committed to git)
