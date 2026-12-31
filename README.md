@@ -98,10 +98,38 @@ Once everything is saved, `add` deletes the lineup file. If something goes wrong
 
 `python3 score_table.py` counts the shows on your list by score and status, and prints a Markdown table. It needs a login, and only reads your list. With Claude, type `/score-table`.
 
+## Theme songs
+
+`theme_songs.py` finds the full official audio on YouTube for the opening and ending themes of the shows you're watching, and prints the links as Markdown. It needs a login, and only reads your list. Unlike the other scripts, it needs a package (`ytmusicapi`), so set it up once:
+
+```
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+Then:
+
+```
+.venv/bin/python theme_songs.py                               # shows you're watching
+.venv/bin/python theme_songs.py --status completed --limit 5  # 5 most recently updated completed shows
+.venv/bin/python theme_songs.py --status any --season "fall 2026" --score 8-10
+.venv/bin/python theme_songs.py --status any --title frieren  # shows on your list by title
+.venv/bin/python theme_songs.py --find "cowboy bebop"         # look up MAL ids for any show
+.venv/bin/python theme_songs.py --id 52991                    # any show by its MAL id
+```
+
+Filters combine, and only cover watching shows unless you give a `--status`. With Claude, type `/theme-songs`, plus any criteria in plain words: `/theme-songs completed shows from fall 2026 I scored 8 or higher`.
+
+It skips music videos, TV-size cuts, instrumentals and covers. Links marked "check" are possible matches to confirm yourself, with the reason. `ytmusicapi` is unofficial, so a YouTube Music change can break it; updating the package usually fixes that.
+
+Run the tests with `python3 -m unittest`. They don't need a login or a connection.
+
 ## Files
 
 - `season_lineup.py`: the lineup script
 - `score_table.py`: the score table script
+- `theme_songs.py`, `requirements.txt`: the theme song script and the package it needs
+- `test_theme_songs.py`: tests for the theme song script
 - `mal_auth.py`: MAL login
 - `.claude/skills/`: the steps Claude follows for each script
 - `.env`, `.tokens.json`, `.cache/`, `lineups/`: your API details, login, saved season data and temporary lineup files (not committed to git)

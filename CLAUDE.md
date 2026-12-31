@@ -5,3 +5,4 @@
 - MAL only supports the `plain` PKCE method.
 - `season_lineup.py` matches and dates the user's seasonal lineups. When they paste one, follow the `season-lineup` skill (`.claude/skills/season-lineup/SKILL.md`).
 - `score_table.py` counts the user's list by score and status. See the `score-table` skill (`.claude/skills/score-table/SKILL.md`).
+- `theme_songs.py` finds the full official YouTube audio for the openings and endings of the user's shows. Run it with `.venv/bin/python` (it needs `ytmusicapi`, from `requirements.txt`). See the `theme-songs` skill (`.claude/skills/theme-songs/SKILL.md`).
