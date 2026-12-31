@@ -4,7 +4,7 @@
   python3 season_lineup.py fetch 2027 winter       list every show in a season (one API call)
   python3 season_lineup.py match lineup.txt        turn a plain-text lineup into lineups/X.json
   python3 season_lineup.py format lineups/X.json   print the dated, sorted lineup
-  python3 season_lineup.py add lineups/X.json      add the matches as Plan to Watch
+  python3 season_lineup.py add lineups/X.json      add the matches as Plan to Watch, tagged with the season
   python3 season_lineup.py add X.json --dry-run    show what would be added
 
 `match` is optional: it suggests shows by comparing titles and asks about unclear ones.
@@ -290,7 +290,7 @@ def format_lineup(path):
                 day, warning = eastern_date(show, nodes[show["id"]])
                 if warning:
                     warnings.append(f"{line}: {warning}")
-            text = f"{line} ({day:%A, %b} {day.day})" if day else line
+            text = f"{line} ({day:%a, %m/%d})" if day else line
             # Undated shows go last; same-day shows are alphabetical by line text.
             rows.append(((day or date.max, line.casefold()), text))
         rows.sort(key=lambda row: row[0])
@@ -301,12 +301,14 @@ def format_lineup(path):
 
 
 def my_list(headers):
+    """Return {MAL ID: (status, tags)} for the whole list."""
     entries = {}
-    url = f"{API_URL}/users/@me/animelist?limit=1000&nsfw=true&fields=list_status"
+    url = f"{API_URL}/users/@me/animelist?limit=1000&nsfw=true&fields=list_status%7Btags%7D"
     while url:
         page = api(url, headers)
         for item in page["data"]:
-            entries[item["node"]["id"]] = item["list_status"]["status"]
+            status = item["list_status"]
+            entries[item["node"]["id"]] = (status["status"], status.get("tags") or [])
         url = (page.get("paging") or {}).get("next")
     return entries
 
@@ -316,25 +318,39 @@ def add(path, dry_run):
     headers = {"Authorization": f"Bearer {get_access_token()}"}
     current = my_list(headers)
     ids = [s["id"] for sec in lineup["sections"] for s in sec["shows"] if s.get("id") is not None]
-    added = []
+    season_tag = f"{lineup['season'].title()} {lineup['year']}"
+    expected = {}
     for anime_id in ids:
         title = nodes[anime_id]["title"]
-        if anime_id in current:  # never overwrite an existing entry
-            print(f"already {current[anime_id]}: {title}")
-        elif dry_run:
-            print(f"would add: {title}")
-        else:
-            api(f"{API_URL}/anime/{anime_id}/my_list_status", headers,
-                {"status": "plan_to_watch"}, "PATCH")
-            added.append(anime_id)
-            print(f"added: {title}")
+        status, tags = current.get(anime_id, (None, []))
+        if status and status != "plan_to_watch":  # leave shows in any other status alone
+            print(f"unchanged, already {status}: {title}")
+            continue
+        if season_tag.casefold() in (tag.casefold() for tag in tags):
+            print(f"unchanged, already tagged: {title}")
+            continue
+        # MAL replaces every tag on update, so send the existing ones too.
+        new_tags = [*tags, season_tag]
+        form = {"tags": ",".join(new_tags)}
+        if not status:
+            form["status"] = "plan_to_watch"
+        if not dry_run:
+            api(f"{API_URL}/anime/{anime_id}/my_list_status", headers, form, "PATCH")
+            expected[anime_id] = new_tags
             time.sleep(0.5)
-    if added:
+        action = "tag" if status else "add and tag"
+        done = "tagged" if status else "added and tagged"
+        print(f"{'would ' + action if dry_run else done} {season_tag}: {title}")
+    if expected:
         final = my_list(headers)
-        missing = [nodes[i]["title"] for i in added if final.get(i) != "plan_to_watch"]
-        if missing:
-            raise AuthError("Not on the list after adding: " + ", ".join(missing))
-        print(f"Verified {len(added)} added. List size {len(current)} -> {len(final)}.")
+        wrong = []
+        for anime_id, tags in expected.items():
+            status, saved = final.get(anime_id, (None, []))
+            if status != "plan_to_watch" or set(saved) != set(tags):
+                wrong.append(nodes[anime_id]["title"])
+        if wrong:
+            raise AuthError("Not saved as expected: " + ", ".join(wrong))
+        print(f"Verified {len(expected)} updated. List size {len(current)} -> {len(final)}.")
 
 
 def main():

@@ -3,9 +3,9 @@
 Takes a plain-text list of shows for an upcoming season and:
 
 1. matches each one to MyAnimeList (MAL)
-2. adds its premiere date in US Eastern time
+2. adds its premiere date in US Eastern time, such as `(Wed, 01/13)`
 3. sorts each section by date, then alphabetically
-4. adds the shows to your MAL list as "Plan to Watch"
+4. adds the shows to your MAL list as "Plan to Watch", tagged with the season (such as "Winter 2027")
 
 You can have Claude do it or run the script yourself. Claude also handles nicknames, unclear matches and missing dates by searching the web.
 
@@ -81,7 +81,7 @@ python3 season_lineup.py add lineups/2027-winter.json --dry-run
 python3 season_lineup.py add lineups/2027-winter.json
 ```
 
-`--dry-run` shows what would be added without changing anything. Shows already on your list are never changed.
+`--dry-run` shows what would be added without changing anything. Shows already in Plan to Watch get the season tag and keep their other tags. Shows with any other status are left alone.
 
 ### Good to know
 
