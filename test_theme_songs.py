@@ -1,5 +1,7 @@
 """Offline tests for theme_songs.py. Run with: python3 -m unittest"""
 import argparse
+import subprocess
+import sys
 import unittest
 from unittest import mock
 
@@ -154,6 +156,60 @@ class FindTest(unittest.TestCase):
 
     def test_symbol_title(self):
         self.assertEqual(self.find(FakeYouTube([song("!!!", "Foo")]), ts.parse_theme('"!!!" by Foo'))[1], "ok")
+
+
+class CopyTest(unittest.TestCase):
+    show = {"title": "Show"}
+
+    def row(self, theme, result):
+        return ts.table_row("Opening", self.show, theme, ts.parse_theme(theme), result)
+
+    def test_links_and_table(self):
+        found = (song("Foo", "Bar", video="a"), "ok", None)
+        check = (song("Fooo", "Bar", video="b"), "check", "why")
+        rows = [self.row('"Foo (ふう)" by Bar (ep 1)', found), self.row('"Foo" by Bar (ep 2)', found),
+                self.row('"Foo" by Bar', check), self.row('"Foo" by Bar', (None, "missing", None)),
+                self.row("unreadable", None)]
+        link = "https://www.youtube.com/watch?v="
+        self.assertEqual(ts.clipboard_text(rows, "links"), (f"{link}a\n{link}b", 2))
+        text, count = ts.clipboard_text(rows, "table")
+        lines = [line.split("\t") for line in text.split("\n")]
+        self.assertEqual(count, 5)
+        self.assertEqual({len(line) for line in lines}, {len(ts.COLUMNS)})
+        self.assertEqual(lines[1], ["Show", "Opening", "Foo (ふう)", "Bar", "ep 1", f"{link}a", ""])
+        self.assertIn("check", lines[3][-1])
+        self.assertEqual(lines[4][-2:], ["", "no official audio found"])
+
+    def test_nothing_found(self):
+        self.assertEqual(ts.clipboard_text([self.row('"Foo" by Bar', (None, "missing", None))], "links"), ("", 0))
+
+    def test_cells(self):
+        for text in ("=LOVE", "+1", "1/3", "86", "March 9", "9 mar 2026", "Sept. 1st", "1,000", "100%", "$5", "1e5",
+                     "9:00 PM", "True", "FALSE", "3月9日", '"Bungaku Shoujo" Movie', '"Foo by', "'Tis"):
+            self.assertEqual(ts.cell(text), "'" + text)
+        for text in ("7co", "eps 1-2", "", "March", "Marching 9", "True Love", "D-51", "The 1", "May I 9", "!!!",
+                     "https://www.youtube.com/watch?v=1", "8 Beat Story", "Monday"):
+            self.assertEqual(ts.cell(text), text)
+        self.assertEqual(ts.cell("a\tb\nc"), "a b c")
+
+    def test_clipboard_fallback(self):
+        fail, work = ["sh", "-c", "echo no display >&2; exit 1"], ["sh", "-c", "cat"]
+        self.assertIsNone(ts.copy_text("x", [fail, work]))
+        self.assertEqual(ts.copy_text("x", [fail]), "sh: no display")
+        self.assertIn("no-such-command", ts.copy_text("x", [["no-such-command"]]))
+
+    def test_background_clipboard_does_not_hold_output(self):
+        code = ("import theme_songs as ts; "
+                "print(ts.copy_text('x', [['sh', '-c', 'cat >/dev/null; sleep 5 &']]))")
+        done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=4,
+                              cwd=ts.__file__.rpartition("/")[0])
+        self.assertEqual(done.stdout, "None\n", done.stderr)
+
+    def test_pbcopy_locale(self):
+        with mock.patch.dict(ts.os.environ, {"LC_ALL": "C"}), mock.patch.object(ts.subprocess, "run") as run:
+            ts.copy_text("ふう", [["pbcopy"]])
+        env = run.call_args.kwargs["env"]
+        self.assertEqual((env.get("LC_ALL"), env["LC_CTYPE"]), (None, "UTF-8"))
 
 
 class ListTest(unittest.TestCase):

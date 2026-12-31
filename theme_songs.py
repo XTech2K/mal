@@ -7,6 +7,8 @@
   .venv/bin/python theme_songs.py --status any --title frieren  shows on your list by title
   .venv/bin/python theme_songs.py --find "cowboy bebop"         look up MAL ids for any show
   .venv/bin/python theme_songs.py --id 52991                    any show by its MAL id (repeatable)
+  .venv/bin/python theme_songs.py --copy                        also copy the links, one per line
+  .venv/bin/python theme_songs.py --copy table                  also copy a table to paste into a spreadsheet
 
 Filters combine, and only cover watching shows unless you give a --status.
 
@@ -17,8 +19,12 @@ Theme names come from MAL. Songs are searched on YouTube Music, keeping only off
 covers are skipped. A link marked "check" is a possible match to confirm yourself, with the reason.
 """
 import argparse
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 import urllib.parse
@@ -27,11 +33,28 @@ from difflib import SequenceMatcher
 
 from mal_auth import API_URL, AuthError, get_access_token, request_json
 
+# Text a spreadsheet would change: formulas, opening quotes, true/false, and anything made only of
+# digits, symbols and date words, such as "March 9" or "100%"
+DATE_WORDS = (r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?"
+              r"|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?"
+              r"|(?:mon|tues?|wed(?:nes)?|thu(?:rs?)?|fri|sat(?:ur)?|sun)(?:day)?")
+UNSAFE_CELL = re.compile(
+    rf"""[=+\-@'"]|(?:true|false)$|(?=.*\d)(?:[\d\W_年月日]|(?:{DATE_WORDS}|am|pm|st|nd|rd|th|e)(?![a-z]))+$""",
+    re.I | re.S)
+
 STATUSES = ("watching", "completed", "on_hold", "dropped", "plan_to_watch", "any")
 FIELDS = "alternative_titles,opening_themes,ending_themes"
 OFFICIAL_AUDIO = "MUSIC_VIDEO_TYPE_ATV"
 MIN_SECONDS = 110  # TV-size cuts run about 90 seconds and aren't always labelled
 WORKERS = 4
+COLUMNS = ["Show", "Type", "Song", "Artist", "Episodes", "Link", "Note"]
+LINK = COLUMNS.index("Link")
+# On Windows (and WSL), clip.exe would garble Japanese or add a hidden character to the first cell
+CLIPBOARDS = (
+    ["powershell.exe", "-NoProfile", "-Command",
+     "[Console]::InputEncoding = New-Object Text.UTF8Encoding $false; "
+     "Set-Clipboard -Value ([Console]::In.ReadToEnd())"],
+    ["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"])
 THEME_PARTS = (r'^(?:#?\w{{1,4}}\s*[:;]\s*|#\w+\s+)?"(?P<title>.+?){quote}(?P<after>\s*\([^()]*\))?'
                r'(?:\s*,?\s*(?:composed |performed |sung )?by\s+(?P<artist>.+?))?'
                r'(?:\s*\((?P<episodes>[^()]*\beps?\b.*)\))?\s*$')
@@ -408,6 +431,23 @@ def show_name(show):
     return (show.get("alternative_titles") or {}).get("en") or show["title"]
 
 
+def explain(result):
+    """Return (link or "", note) for a search result."""
+    song, status, problem = result
+    if song:
+        note = ""
+        if status == "check":
+            names = ", ".join(artist["name"] for artist in song.get("artists") or [])
+            note = (f'check: listed as "{song["title"]}" by {names or "no artist"}, '
+                    f'{song.get("duration") or "unknown length"}; {problem}')
+        return f"https://www.youtube.com/watch?v={song['videoId']}", note
+    if isinstance(status, Exception):
+        return "", f"search failed ({type(status).__name__}: {str(status)[:80]})"
+    if status == "other":
+        return "", "no full official audio found, only a music video, TV-size cut or instrumental"
+    return "", "no official audio found"
+
+
 def describe(show, text, theme, result):
     def escape(value):
         return re.sub(r"([\[\]*_|])", r"\\\1", value)
@@ -416,20 +456,57 @@ def describe(show, text, theme, result):
     label = f'"{theme["title"]}"' + (f' by {theme["artist"]}' if theme["artist"] else "")
     if theme["episodes"]:
         label += f' ({theme["episodes"]})'
-    song, status, problem = result
-    if song:
-        outcome = f"https://www.youtube.com/watch?v={song['videoId']}"
-        if status == "check":
-            names = ", ".join(artist["name"] for artist in song.get("artists") or [])
-            outcome += (f' (check: listed as "{escape(song["title"])}" by {escape(names) or "no artist"}, '
-                        f'{song.get("duration") or "unknown length"}; {problem})')
-    elif isinstance(status, Exception):
-        outcome = f"search failed ({type(status).__name__}: {str(status)[:80]})"
-    elif status == "other":
-        outcome = "no full official audio found, only a music video, TV-size cut or instrumental"
-    else:
-        outcome = "no official audio found"
+    link, note = explain(result)
+    outcome = f"{link} ({escape(note)})" if link and note else link or escape(note)
     return f"- **{escape(show_name(show))}**: {escape(label)}: {outcome}"
+
+
+def table_row(kind, show, text, theme, result):
+    if not theme:
+        return [show_name(show), kind, text, "", "", "", "couldn't read MAL's entry"]
+    return [show_name(show), kind, theme["title"], theme["artist"] or "", theme["episodes"] or "",
+            *explain(result)]
+
+
+def cell(value):
+    """Keep text in one cell and as it is. Spreadsheets hide a leading apostrophe."""
+    value = " ".join(value.split())
+    return f"'{value}" if UNSAFE_CELL.match(value) else value
+
+
+def clipboard_text(rows, mode):
+    """Return the text to paste and how many rows it has, without the header."""
+    if mode == "links":
+        lines = list(dict.fromkeys(row[LINK] for row in rows if row[LINK]))
+        return "\n".join(lines), len(lines)
+    return "\n".join("\t".join(map(cell, row)) for row in [COLUMNS, *rows]), len(rows)
+
+
+def find_clipboards():
+    """Return the clipboard commands installed on this computer."""
+    return [command for command in CLIPBOARDS if shutil.which(command[0])]
+
+
+def copy_text(text, commands):
+    """Copy with the first command that works. Return None, or the last error."""
+    problem = None
+    for command in commands:
+        env = dict(os.environ)
+        if command[0] == "pbcopy":  # it reads text using the locale, which may not be UTF-8
+            env.pop("LC_ALL", None)
+            env["LC_CTYPE"] = "UTF-8"
+        # xclip stays running to serve the clipboard, so it mustn't hold this script's output open
+        with tempfile.TemporaryFile() as errors:
+            try:
+                subprocess.run(command, input=text.encode(), check=True, timeout=30, env=env,
+                               stdout=subprocess.DEVNULL, stderr=errors)
+                return None
+            except (OSError, subprocess.SubprocessError) as error:
+                errors.seek(0)
+                details = errors.read().decode(errors="replace").strip()
+                reason = details.splitlines()[0] if details else type(error).__name__
+                problem = f"{command[0]}: {reason}"
+    return problem
 
 
 def main():
@@ -442,6 +519,8 @@ def main():
     parser.add_argument("--title", help="part of the title, in any language MAL lists")
     parser.add_argument("--id", type=int, action="append", help="a MAL anime id, instead of your list")
     parser.add_argument("--find", metavar="NAME", help="only search MAL and print matching ids")
+    parser.add_argument("--copy", nargs="?", const="links", choices=("links", "table"),
+                        help="also copy the links (default) or a full table to the clipboard")
     args = parser.parse_args()
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be at least 1")
@@ -452,6 +531,9 @@ def main():
             return print_search(args.find, get_access_token())
         except (AuthError, OSError) as error:
             sys.exit(f"Error: {error}")
+    clipboards = find_clipboards() if args.copy else []
+    if args.copy and not clipboards:
+        sys.exit("--copy needs a clipboard command: powershell.exe, pbcopy, wl-copy or xclip.")
     try:
         from ytmusicapi import YTMusic
     except ImportError:
@@ -475,6 +557,7 @@ def main():
             return None, error, None
 
     failed = False
+    rows = []
     with ThreadPoolExecutor(WORKERS) as pool:
         for heading, field in (("Openings", "opening_themes"), ("Endings", "ending_themes")):
             entries = [(show, item["text"], parse_theme(item["text"]))
@@ -483,6 +566,7 @@ def main():
             for entry, result in zip(entries, pool.map(search, entries)):
                 failed |= bool(result) and isinstance(result[1], Exception)
                 print(describe(*entry, result), flush=True)
+                rows.append(table_row(heading[:-1], *entry, result))
             for show in shows:
                 if not show.get(field):
                     print(f"- **{show_name(show)}**: none listed on MAL")
@@ -490,6 +574,16 @@ def main():
     if errors:
         print("## Shows that couldn't be loaded from MAL\n")
         print("\n".join(f"- {error}" for error in errors), flush=True)
+    if args.copy:
+        text, count = clipboard_text(rows, args.copy)
+        what = "links" if args.copy == "links" else "table rows"
+        if not count:
+            print(f"No {what} to copy, so the clipboard is unchanged.", file=sys.stderr)
+        else:
+            problem = copy_text(text, clipboards)
+            if problem:
+                sys.exit(f"Couldn't copy to the clipboard ({problem})")
+            print(f"Copied {count} {what} to the clipboard.", file=sys.stderr)
     if failed or errors:
         sys.exit("Some searches failed. Run it again to retry them.")
 
