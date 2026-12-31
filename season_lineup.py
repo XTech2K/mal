@@ -2,21 +2,27 @@
 """Seasonal lineup helper (standard library only).
 
   python3 season_lineup.py fetch 2027 winter       list every show in a season (one API call)
+  python3 season_lineup.py match lineup.txt        turn a plain-text lineup into lineups/X.json
   python3 season_lineup.py format lineups/X.json   print the dated, sorted lineup
   python3 season_lineup.py add lineups/X.json      add the matches as Plan to Watch
   python3 season_lineup.py add X.json --dry-run    show what would be added
 
-`format` reads the season saved by `fetch` and makes no API calls.
+`match` is optional: it suggests shows by comparing titles and asks about unclear ones.
+`match` and `format` use the season saved by `fetch`; `match` fetches it if needed.
 The full workflow and lineup file format are in .claude/skills/season-lineup/SKILL.md.
 """
 import argparse
 import json
+import math
+import re
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date, datetime
+from difflib import SequenceMatcher
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -61,13 +67,21 @@ def date_problem(node):
     return None
 
 
-def fetch(year, season):
+def download(year, season):
+    """Fetch a season in one API call and save it."""
     query = urllib.parse.urlencode({"limit": 500, "nsfw": "true", "fields": FIELDS})
     result = api(f"{API_URL}/anime/season/{year}/{season}?{query}",
                  {"X-MAL-CLIENT-ID": load_config()["MAL_CLIENT_ID"]})
     nodes = [item["node"] for item in result["data"]]
     CACHE.mkdir(exist_ok=True)
     cache_file(year, season).write_text(json.dumps(nodes, ensure_ascii=False, indent=1))
+    if (result.get("paging") or {}).get("next"):
+        print("WARNING: MAL has more shows than fit in one call", file=sys.stderr)
+    return nodes
+
+
+def fetch(year, season):
+    nodes = download(year, season)
     for n in nodes:
         alt = n.get("alternative_titles") or {}
         broadcast = n.get("broadcast") or {}
@@ -77,8 +91,156 @@ def fetch(year, season):
         print(n["id"], n["title"], alt.get("en") or "-", "; ".join(alt.get("synonyms") or []) or "-",
               n["media_type"], when + (f" [CHECK: {problem}]" if problem else ""), sep=" | ")
     print(f"{len(nodes)} shows")
-    if (result.get("paging") or {}).get("next"):
-        print("WARNING: MAL has more shows than fit in one call")
+
+
+SURE_SCORE = 0.85  # accept without asking at or above this...
+SURE_MARGIN = 0.1  # ...if the runner-up is at least this far behind
+MIN_SCORE = 0.4  # don't suggest anything below this
+
+
+def words(text):
+    text = unicodedata.normalize("NFKD", text).casefold()
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    return re.findall(r"\w+", text.replace("_", " "))
+
+
+def split_season(text):
+    """Return (words without the season marker, season number or None)."""
+    pattern = r"\b(?:s|season )(\d+)\b|\b(\d+)(?:st|nd|rd|th) season\b"
+    joined = " ".join(words(text))
+    found = re.search(pattern, joined)
+    number = int(found.group(1) or found.group(2)) if found else None
+    return re.sub(pattern, " ", joined).split(), number
+
+
+class Matcher:
+    """Score lineup lines against every title, English title and synonym in a season."""
+
+    def __init__(self, nodes):
+        self.shows = []
+        counts = {}
+        for node in nodes:
+            alt = node.get("alternative_titles") or {}
+            names = [node["title"], alt.get("en"), *(alt.get("synonyms") or [])]
+            parsed = [split_season(name) for name in names if name]
+            self.shows.append((node, [w for w, _ in parsed], {n for _, n in parsed if n}))
+            for word in {w for name, _ in parsed for w in name}:
+                counts[word] = counts.get(word, 0) + 1
+        # Rare words identify a show better than common ones like "isekai" or "no".
+        self.weights = {w: math.log(1 + len(nodes) / n) for w, n in counts.items()}
+        self.rarest = math.log(1 + len(nodes))
+
+    def rank(self, line):
+        """Return [(score, node)], best first."""
+        query, season = split_season(line)
+        if not query:
+            return []
+        weights = [self.weights.get(w, self.rarest) for w in query]
+        closeness = {}
+
+        def close(a, b):
+            if (a, b) not in closeness:
+                ratio = 1.0 if a == b else SequenceMatcher(None, a, b).ratio()
+                closeness[a, b] = ratio if ratio >= 0.8 else 0.0
+            return closeness[a, b]
+
+        ranked = []
+        for node, names, seasons in self.shows:
+            best = 0.0
+            for name in names:
+                if name:
+                    hits = sum(weight * max(close(q, w) for w in name)
+                               for q, weight in zip(query, weights))
+                    best = max(best, hits / sum(weights) + (0.1 if name == query else 0))
+            if season and season not in seasons:
+                best -= 0.3
+            if best >= MIN_SCORE:
+                ranked.append((best, node))
+        return sorted(ranked, key=lambda item: -item[0])
+
+
+def is_sure(ranked):
+    return bool(ranked) and ranked[0][0] >= SURE_SCORE and (
+        len(ranked) == 1 or ranked[0][0] - ranked[1][0] >= SURE_MARGIN)
+
+
+def parse_lineup(text):
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    title = lines[0] if lines else ""
+    season = re.search(r"\b(winter|spring|summer|fall|autumn)\b", title, re.I)
+    year = re.search(r"\b(20\d\d)\b", title)
+    if not season or not year:
+        raise AuthError('The first line must name the season, e.g. "Winter 2027 Lineup"')
+    name = season.group(1).lower().replace("autumn", "fall")
+    lineup = {"title": title, "year": int(year.group(1)), "season": name, "sections": []}
+    for line in lines[1:]:
+        if line.endswith(":"):
+            lineup["sections"].append({"name": line[:-1].rstrip(), "shows": []})
+        elif not lineup["sections"]:
+            raise AuthError(f'"{line}" comes before any section (a line ending in a colon)')
+        else:
+            lineup["sections"][-1]["shows"].append({"line": line, "id": None})
+    return lineup
+
+
+def ask(line, options, nodes):
+    """Let the user settle an unclear match. Returns a MAL ID or None."""
+    print(f"\n{line}: " + ("which one?" if options else "no suggestions"))
+    for number, node in enumerate(options, 1):
+        print(f"  {number}. {node['title']} [{node['id']}]")
+    while True:
+        answer = input("  Number, MAL ID, or Enter to skip: ").strip()
+        if not answer:
+            return None
+        if answer.isdecimal():
+            value = int(answer)
+            if 1 <= value <= len(options):
+                return options[value - 1]["id"]
+            if value in nodes:
+                return value
+        print("  That isn't one of the options or an ID from this season.")
+
+
+def match(path, force, prompt):
+    lineup = parse_lineup(Path(path).read_text(encoding="utf-8-sig"))
+    year, season = lineup["year"], lineup["season"]
+    output = ROOT / "lineups" / f"{year}-{season}.json"
+    if output.exists() and not force:
+        raise AuthError(f"{output} already exists. Use --force to replace it.")
+    saved = cache_file(year, season)
+    nodes = json.loads(saved.read_text()) if saved.exists() else download(year, season)
+    by_id = {n["id"]: n for n in nodes}
+    matcher = Matcher(nodes)
+    shows = [show for section in lineup["sections"] for show in section["shows"]]
+    unclear, used = [], {}
+    for show in shows:
+        ranked = matcher.rank(show["line"])
+        if is_sure(ranked) and ranked[0][1]["id"] not in used:
+            show["id"] = ranked[0][1]["id"]
+            used[show["id"]] = show["line"]
+            print(f"matched: {show['line']} -> {ranked[0][1]['title']}")
+        else:
+            unclear.append((show, [node for _, node in ranked[:5]]))
+    for show, options in unclear:
+        if prompt:
+            choice = ask(show["line"], options, by_id)
+            while choice in used:
+                print(f"  Already used for {used[choice]}.")
+                choice = ask(show["line"], options, by_id)
+            if choice is not None:
+                show["id"] = choice
+                used[choice] = show["line"]
+        else:
+            ideas = "; ".join(f"{n['title']} [{n['id']}]" for n in options) or "no suggestions"
+            print(f"UNCLEAR: {show['line']}: {ideas}")
+    output.parent.mkdir(exist_ok=True)
+    output.write_text(json.dumps(lineup, ensure_ascii=False, indent=2) + "\n")
+    print(f"\nMatched {len(used)} of {len(shows)}. Saved {output}")
+    for show in shows:
+        problem = show["id"] and date_problem(by_id[show["id"]])
+        if problem:
+            print(f'Look up the date and add "jst": {show["line"]} ({problem})')
+    print("Check the matches above, then run format.")
 
 
 def load_lineup(path):
@@ -182,6 +344,10 @@ def main():
     p = commands.add_parser("fetch")
     p.add_argument("year", type=int)
     p.add_argument("season", choices=SEASONS)
+    p = commands.add_parser("match")
+    p.add_argument("lineup", help="text file with the lineup")
+    p.add_argument("--force", action="store_true", help="replace an existing lineup file")
+    p.add_argument("--no-prompt", action="store_true", help="list unclear shows without asking")
     commands.add_parser("format").add_argument("lineup")
     p = commands.add_parser("add")
     p.add_argument("lineup")
@@ -190,12 +356,18 @@ def main():
     try:
         if args.command == "fetch":
             fetch(args.year, args.season)
+        elif args.command == "match":
+            match(args.lineup, args.force, sys.stdin.isatty() and not args.no_prompt)
         elif args.command == "format":
             format_lineup(args.lineup)
         else:
             add(args.lineup, args.dry_run)
     except AuthError as error:
         sys.exit(f"Error: {error}")
+    except OSError as error:
+        sys.exit(f"Error: {error}")
+    except (KeyboardInterrupt, EOFError):
+        sys.exit("\nCancelled.")
 
 
 if __name__ == "__main__":
