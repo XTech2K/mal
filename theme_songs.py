@@ -19,10 +19,12 @@ Theme names come from MAL. Songs are searched on YouTube Music, keeping only off
 covers are skipped. A link marked "check" is a possible match to confirm yourself, with the reason.
 """
 import argparse
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 import urllib.parse
@@ -30,6 +32,15 @@ from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 
 from mal_auth import API_URL, AuthError, get_access_token, request_json
+
+# Text a spreadsheet would change: formulas, opening quotes, true/false, and anything made only of
+# digits, symbols and date words, such as "March 9" or "100%"
+DATE_WORDS = (r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?"
+              r"|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?"
+              r"|(?:mon|tues?|wed(?:nes)?|thu(?:rs?)?|fri|sat(?:ur)?|sun)(?:day)?")
+UNSAFE_CELL = re.compile(
+    rf"""[=+\-@'"]|(?:true|false)$|(?=.*\d)(?:[\d\W_年月日]|(?:{DATE_WORDS}|am|pm|st|nd|rd|th|e)(?![a-z]))+$""",
+    re.I | re.S)
 
 STATUSES = ("watching", "completed", "on_hold", "dropped", "plan_to_watch", "any")
 FIELDS = "alternative_titles,opening_themes,ending_themes"
@@ -458,9 +469,9 @@ def table_row(kind, show, text, theme, result):
 
 
 def cell(value):
-    """Make text safe to paste: one cell each, and not read as a formula, number or date."""
+    """Keep text in one cell and as it is. Spreadsheets hide a leading apostrophe."""
     value = " ".join(value.split())
-    return f"'{value}" if re.match(r"[=+\-@']|[\d\s/.:-]+$", value) else value
+    return f"'{value}" if UNSAFE_CELL.match(value) else value
 
 
 def clipboard_text(rows, mode):
@@ -471,9 +482,31 @@ def clipboard_text(rows, mode):
     return "\n".join("\t".join(map(cell, row)) for row in [COLUMNS, *rows]), len(rows)
 
 
-def find_clipboard():
-    """Return the command that copies text on this computer, or None."""
-    return next((command for command in CLIPBOARDS if shutil.which(command[0])), None)
+def find_clipboards():
+    """Return the clipboard commands installed on this computer."""
+    return [command for command in CLIPBOARDS if shutil.which(command[0])]
+
+
+def copy_text(text, commands):
+    """Copy with the first command that works. Return None, or the last error."""
+    problem = None
+    for command in commands:
+        env = dict(os.environ)
+        if command[0] == "pbcopy":  # it reads text using the locale, which may not be UTF-8
+            env.pop("LC_ALL", None)
+            env["LC_CTYPE"] = "UTF-8"
+        # xclip stays running to serve the clipboard, so it mustn't hold this script's output open
+        with tempfile.TemporaryFile() as errors:
+            try:
+                subprocess.run(command, input=text.encode(), check=True, timeout=30, env=env,
+                               stdout=subprocess.DEVNULL, stderr=errors)
+                return None
+            except (OSError, subprocess.SubprocessError) as error:
+                errors.seek(0)
+                details = errors.read().decode(errors="replace").strip()
+                reason = details.splitlines()[0] if details else type(error).__name__
+                problem = f"{command[0]}: {reason}"
+    return problem
 
 
 def main():
@@ -498,8 +531,8 @@ def main():
             return print_search(args.find, get_access_token())
         except (AuthError, OSError) as error:
             sys.exit(f"Error: {error}")
-    clipboard = find_clipboard() if args.copy else None
-    if args.copy and not clipboard:
+    clipboards = find_clipboards() if args.copy else []
+    if args.copy and not clipboards:
         sys.exit("--copy needs a clipboard command: powershell.exe, pbcopy, wl-copy or xclip.")
     try:
         from ytmusicapi import YTMusic
@@ -547,10 +580,9 @@ def main():
         if not count:
             print(f"No {what} to copy, so the clipboard is unchanged.", file=sys.stderr)
         else:
-            try:
-                subprocess.run(clipboard, input=text.encode(), check=True, timeout=30)
-            except (OSError, subprocess.SubprocessError) as error:
-                sys.exit(f"Couldn't copy to the clipboard: {error}")
+            problem = copy_text(text, clipboards)
+            if problem:
+                sys.exit(f"Couldn't copy to the clipboard ({problem})")
             print(f"Copied {count} {what} to the clipboard.", file=sys.stderr)
     if failed or errors:
         sys.exit("Some searches failed. Run it again to retry them.")
